@@ -2,10 +2,16 @@ package za.co.faceforge
 
 import android.Manifest
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Bundle
+import android.view.View
 import android.widget.Button
+import android.widget.ImageView
+import android.widget.ProgressBar
 import android.widget.TextView
+import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.camera.core.CameraSelector
@@ -15,28 +21,64 @@ import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.core.content.ContextCompat
 import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.face.Face
 import com.google.mlkit.vision.face.FaceDetection
 import com.google.mlkit.vision.face.FaceDetector
 import com.google.mlkit.vision.face.FaceDetectorOptions
 import java.util.concurrent.Executors
+import kotlin.concurrent.thread
 
 class MainActivity : AppCompatActivity() {
     private lateinit var previewView: PreviewView
     private lateinit var faceOverlay: FaceOverlayView
     private lateinit var statusText: TextView
+    private lateinit var downloadProgress: ProgressBar
+    private lateinit var swapButton: Button
     private val cameraExecutor = Executors.newSingleThreadExecutor()
+    private val ioExecutor = Executors.newSingleThreadExecutor()
     private var sourceFaceUri: Uri? = null
+    private var sourceBitmap: Bitmap? = null
+    private var sourceFace: Face? = null
     private var cameraStarted = false
     private var faceDetector: FaceDetector? = null
     private var lastFaceCount = -1
     private var lastSourceLoaded = false
+    private var lastFaces: List<Face> = emptyList()
+    private var lastFrameBitmap: Bitmap? = null
+    private val swapEngine by lazy { SwapEngine(applicationContext) }
 
     private val sourcePicker = registerForActivityResult(ActivityResultContracts.GetContent()) { uri ->
         sourceFaceUri = uri
-        statusText.text = if (uri != null) {
-            "Source image selected. Face alignment is the next stage."
-        } else {
-            "No source image selected."
+        sourceBitmap = null
+        sourceFace = null
+        if (uri == null) {
+            statusText.text = "No source image selected."
+            return@registerForActivityResult
+        }
+        statusText.text = "Loading source image…"
+        thread {
+            try {
+                val bmp = contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it) }
+                if (bmp == null) {
+                    runOnUiThread { statusText.text = "Could not read source image." }
+                    return@thread
+                }
+                val scaled = scaleDown(bmp, 1280)
+                if (scaled !== bmp) bmp.recycle()
+                val faces = detectFacesSync(scaled)
+                val face = faces.maxByOrNull { it.boundingBox.width() * it.boundingBox.height() }
+                runOnUiThread {
+                    sourceBitmap = scaled
+                    sourceFace = face
+                    statusText.text = if (face != null) {
+                        "Source face ready (${faces.size} face(s) found). Start camera, then tap Swap still image."
+                    } else {
+                        "No face found in source image. Pick a clearer face photo."
+                    }
+                }
+            } catch (e: Exception) {
+                runOnUiThread { statusText.text = "Source load failed: ${e.localizedMessage}" }
+            }
         }
     }
 
@@ -50,8 +92,11 @@ class MainActivity : AppCompatActivity() {
         previewView = findViewById(R.id.previewView)
         faceOverlay = findViewById(R.id.faceOverlay)
         statusText = findViewById(R.id.statusText)
+        downloadProgress = findViewById(R.id.downloadProgress)
+        swapButton = findViewById(R.id.swapButton)
 
         findViewById<Button>(R.id.sourceButton).setOnClickListener { sourcePicker.launch("image/*") }
+        swapButton.setOnClickListener { onSwapStillClicked() }
         findViewById<Button>(R.id.cameraButton).setOnClickListener {
             if (cameraStarted) {
                 statusText.text = "Camera is running. Close and reopen the app to reset."
@@ -97,7 +142,15 @@ class MainActivity : AppCompatActivity() {
                 faceDetector?.process(input)
                     ?.addOnSuccessListener { faces ->
                         faceOverlay.setFaces(faces, imageWidth, imageHeight, rotation, true)
-                        val sourceLoaded = sourceFaceUri != null
+                        lastFaces = faces
+                        // Keep a small upright bitmap for optional still-swap capture.
+                        try {
+                            val raw = previewView.bitmap
+                            if (raw != null) {
+                                lastFrameBitmap = raw.copy(Bitmap.Config.ARGB_8888, false)
+                            }
+                        } catch (_: Exception) { /* ignore */ }
+                        val sourceLoaded = sourceBitmap != null && sourceFace != null
                         if (faces.size != lastFaceCount || sourceLoaded != lastSourceLoaded) {
                             lastFaceCount = faces.size
                             lastSourceLoaded = sourceLoaded
@@ -128,10 +181,132 @@ class MainActivity : AppCompatActivity() {
         }, ContextCompat.getMainExecutor(this))
     }
 
+    private fun onSwapStillClicked() {
+        val srcBmp = sourceBitmap
+        val srcFace = sourceFace
+        if (srcBmp == null || srcFace == null) {
+            statusText.text = "Pick a source image with a clear face first."
+            return
+        }
+        val frame = try { previewView.bitmap?.copy(Bitmap.Config.ARGB_8888, false) } catch (_: Exception) { null }
+        if (frame == null) {
+            statusText.text = "Start camera and point at a target face first."
+            return
+        }
+        swapButton.isEnabled = false
+        downloadProgress.visibility = View.VISIBLE
+        downloadProgress.isIndeterminate = true
+        statusText.text = "Detecting target face…"
+        ioExecutor.execute {
+            try {
+                val targetFaces = detectFacesSync(frame)
+                val targetFace = targetFaces.maxByOrNull { it.boundingBox.width() * it.boundingBox.height() }
+                if (targetFace == null) {
+                    runOnUiThread {
+                        downloadProgress.visibility = View.GONE
+                        swapButton.isEnabled = true
+                        statusText.text = "No target face found in camera frame."
+                    }
+                    return@execute
+                }
+                val t0 = System.currentTimeMillis()
+                swapEngine.ensureLoaded { msg ->
+                    runOnUiThread {
+                        statusText.text = msg
+                        downloadProgress.isIndeterminate = msg.contains("Loading")
+                    }
+                }
+                runOnUiThread { statusText.text = "Swapping face (still image)…"; downloadProgress.isIndeterminate = true }
+                val result = doSwap(srcBmp, srcFace, frame, targetFace)
+                val ms = System.currentTimeMillis() - t0
+                runOnUiThread {
+                    downloadProgress.visibility = View.GONE
+                    swapButton.isEnabled = true
+                    showSwapResult(result, ms)
+                }
+            } catch (e: Exception) {
+                runOnUiThread {
+                    downloadProgress.visibility = View.GONE
+                    swapButton.isEnabled = true
+                    statusText.text = "Swap failed: ${e.localizedMessage}"
+                }
+            }
+        }
+    }
+
+    private fun doSwap(srcBmp: Bitmap, srcFace: Face, targetBmp: Bitmap, targetFace: Face): Bitmap {
+        val srcCrop = FaceUtils.cropAligned(srcBmp, srcFace, 112) ?: throw IllegalStateException("Could not align source face")
+        val tgtCrop = FaceUtils.cropAligned(targetBmp, targetFace, 224) ?: throw IllegalStateException("Could not align target face")
+        val swap = swapEngine.swapSourceToTarget(srcCrop.first, tgtCrop.first)
+        val out = FaceUtils.pasteBack(targetBmp, swap.bitmap, swap.mask, tgtCrop.second)
+        srcCrop.first.recycle(); tgtCrop.first.recycle(); swap.bitmap.recycle(); swap.mask.recycle()
+        return out
+    }
+
+    private fun showSwapResult(bitmap: Bitmap, ms: Long) {
+        // Save to cache and show in a simple dialog-like overlay via ImageView replacement.
+        val iv = ImageView(this)
+        iv.adjustViewBounds = true
+        iv.setImageBitmap(bitmap)
+        val dialog = android.app.AlertDialog.Builder(this)
+            .setTitle("Face swap result (${ms} ms)")
+            .setView(iv)
+            .setPositiveButton("Close", null)
+            .setNegativeButton("Save") { _, _ ->
+                try {
+                    val out = java.io.File(getExternalFilesDir(null), "faceswap-${System.currentTimeMillis()}.jpg")
+                    java.io.FileOutputStream(out).use { bitmap.compress(Bitmap.CompressFormat.JPEG, 95, it) }
+                    Toast.makeText(this, "Saved: ${out.absolutePath}", Toast.LENGTH_LONG).show()
+                } catch (e: Exception) {
+                    Toast.makeText(this, "Save failed: ${e.localizedMessage}", Toast.LENGTH_LONG).show()
+                }
+            }
+            .create()
+        dialog.show()
+        statusText.text = "Swap complete in ${ms} ms. (still image)"
+    }
+
+    private fun detectFacesSync(bitmap: Bitmap): List<Face> {
+        val opts = FaceDetectorOptions.Builder()
+            .setPerformanceMode(FaceDetectorOptions.PERFORMANCE_MODE_ACCURATE)
+            .setLandmarkMode(FaceDetectorOptions.LANDMARK_MODE_ALL)
+            .setClassificationMode(FaceDetectorOptions.CLASSIFICATION_MODE_NONE)
+            .build()
+        val detector = FaceDetection.getClient(opts)
+        val latch = java.util.concurrent.CountDownLatch(1)
+        var result: List<Face> = emptyList()
+        var err: Exception? = null
+        detector.process(InputImage.fromBitmap(bitmap, 0))
+            .addOnSuccessListener { result = it }
+            .addOnFailureListener { err = it }
+            .addOnCompleteListener { latch.countDown() }
+        latch.await()
+        detector.close()
+        if (err != null) throw err!!
+        return result
+    }
+
+    private fun scaleDown(src: Bitmap, maxDim: Int): Bitmap {
+        val w = src.width; val h = src.height
+        val m = maxOf(w, h)
+        if (m <= maxDim) return src
+        val scale = maxDim.toFloat() / m.toFloat()
+        return Bitmap.createScaledBitmap(src, (w * scale).toInt(), (h * scale).toInt(), true)
+    }
+
+    private fun rotateBitmap(src: Bitmap, rotationDegrees: Int): Bitmap {
+        if (rotationDegrees == 0) return src
+        val m = android.graphics.Matrix()
+        m.postRotate(rotationDegrees.toFloat())
+        return Bitmap.createBitmap(src, 0, 0, src.width, src.height, m, true)
+    }
+
     override fun onDestroy() {
         super.onDestroy()
         faceDetector?.close()
         faceDetector = null
         cameraExecutor.shutdown()
+        ioExecutor.shutdown()
+        swapEngine.close()
     }
 }
