@@ -19,6 +19,11 @@ class SwapEngine(private val context: Context) {
 
     data class SwapResult(val bitmap: Bitmap, val mask: Bitmap)
 
+    data class SourceIdentity(val buildOuts: List<FloatArray>, val buildOutNames: List<String>)
+
+    @Volatile var cachedSourceIdentity: SourceIdentity? = null
+        private set
+
     fun close() {
         synchronized(this) {
             arcSession?.close(); arcSession = null
@@ -44,6 +49,104 @@ class SwapEngine(private val context: Context) {
             unetSession = env.createSession(unetFile.absolutePath, opts)
             buildSession = env.createSession(buildFile.absolutePath, opts)
             ready = true
+        }
+    }
+
+    fun prepareSource(sourceAligned112: Bitmap): SourceIdentity {
+        val arc = arcSession ?: throw IllegalStateException("Models not loaded")
+        val build = buildSession ?: throw IllegalStateException("Models not loaded")
+        val srcInput = FaceUtils.bitmapToFloatNchwRgb(
+            sourceAligned112, 112,
+            floatArrayOf(0.485f, 0.456f, 0.406f),
+            floatArrayOf(0.229f, 0.224f, 0.225f)
+        )
+        val idEmb: FloatArray
+        val idFeat: FloatArray
+        OnnxTensor.createTensor(env, FloatBuffer.wrap(srcInput), longArrayOf(1, 3, 112, 112)).use { srcTensor ->
+            val arcInputs = Collections.singletonMap(arc.inputNames.iterator().next(), srcTensor)
+            arc.run(arcInputs).use { arcOut ->
+                val results = arcOut.map { (it.value as OnnxTensor).value }
+                var emb: FloatArray? = null
+                var feat: FloatArray? = null
+                for (raw in results) {
+                    val flat = flattenToFloatArray(raw)
+                    when (flat.size) {
+                        512 -> emb = flat
+                        512 * 7 * 7 -> feat = flat
+                    }
+                }
+                if (emb == null || feat == null) {
+                    val v0 = flattenToFloatArray(results[0])
+                    val v1 = flattenToFloatArray(results[1])
+                    emb = if (v0.size <= v1.size) v0 else v1
+                    feat = if (v0.size <= v1.size) v1 else v0
+                    if (emb.size != 512) emb = emb.copyOf(512)
+                }
+                idEmb = FaceUtils.l2Normalize(emb!!)
+                idFeat = feat!!
+            }
+        }
+        val buildInputs = mutableMapOf<String, OnnxTensor>()
+        val inputNames = buildSessionInputNames(build)
+        val embTensor = OnnxTensor.createTensor(env, FloatBuffer.wrap(idEmb), longArrayOf(1, 512))
+        val featTensor = OnnxTensor.createTensor(env, FloatBuffer.wrap(idFeat), longArrayOf(1, 512, 7, 7))
+        val embName = inputNames.firstOrNull { it.contains("id_emb") || it == "id_emb" } ?: inputNames[0]
+        val featName = inputNames.firstOrNull { it.contains("id_feature") || it == "id_feature" } ?: inputNames[1]
+        buildInputs[embName] = embTensor
+        buildInputs[featName] = featTensor
+        return try {
+            val buildOutNames = buildSessionOutputNames(build)
+            val buildOuts = build.run(buildInputs).use { buildRes ->
+                buildOutNames.map { n -> flattenToFloatArray((buildRes.get(n).get() as OnnxTensor).value) }
+            }
+            SourceIdentity(buildOuts, buildOutNames).also { cachedSourceIdentity = it }
+        } finally {
+            embTensor.close(); featTensor.close()
+        }
+    }
+
+    fun swapTargetOnly(targetAligned224: Bitmap, source: SourceIdentity): SwapResult {
+        val unet = unetSession ?: throw IllegalStateException("Models not loaded")
+        val targetInput = FaceUtils.bitmapToFloatNchwRgb(
+            targetAligned224, 224,
+            floatArrayOf(0f, 0f, 0f),
+            floatArrayOf(1f, 1f, 1f)
+        )
+        val unetInputNames = unetSessionInputNames(unet)
+        val unetInputs = mutableMapOf<String, OnnxTensor>()
+        val tensorsToClose = mutableListOf<OnnxTensor>()
+        try {
+            val attName = unetInputNames.firstOrNull { it.contains("att_img") } ?: unetInputNames.first()
+            val attTensor = OnnxTensor.createTensor(env, FloatBuffer.wrap(targetInput), longArrayOf(1, 3, 224, 224))
+            unetInputs[attName] = attTensor; tensorsToClose += attTensor
+            val buildNameToArray = source.buildOutNames.zip(source.buildOuts).toMap()
+            for (name in unetInputNames) {
+                if (name == attName) continue
+                val arr = findMatchingBuildOutput(name, buildNameToArray, source.buildOuts, unetInputNames.filter { it != attName }.indexOf(name))
+                val shape = shapeForUnetInput(name, arr.size)
+                val t = OnnxTensor.createTensor(env, FloatBuffer.wrap(arr), shape)
+                unetInputs[name] = t; tensorsToClose += t
+            }
+            unet.run(unetInputs).use { unetRes ->
+                val outNames = unetSessionOutputNames(unet)
+                var imgArr: FloatArray? = null
+                var maskArr: FloatArray? = null
+                for (n in outNames) {
+                    val arr = flattenToFloatArray((unetRes.get(n).get() as OnnxTensor).value)
+                    if (arr.size == 3 * 224 * 224) imgArr = arr
+                    else if (arr.size == 1 * 224 * 224) maskArr = arr
+                }
+                if (imgArr == null || maskArr == null) {
+                    val vals = outNames.map { flattenToFloatArray((unetRes.get(it).get() as OnnxTensor).value) }
+                    imgArr = vals.firstOrNull { it.size == 3 * 224 * 224 } ?: vals[0]
+                    maskArr = vals.firstOrNull { it.size == 1 * 224 * 224 } ?: vals.getOrElse(1) { FloatArray(224 * 224) { 1f } }
+                }
+                val outBitmap = FaceUtils.floatNchwRgbToBitmap(imgArr!!, 224, floatArrayOf(0f, 0f, 0f), floatArrayOf(1f, 1f, 1f))
+                val maskBitmap = FaceUtils.maskToBitmap(maskArr!!, 224)
+                return SwapResult(outBitmap, maskBitmap)
+            }
+        } finally {
+            tensorsToClose.forEach { it.close() }
         }
     }
 

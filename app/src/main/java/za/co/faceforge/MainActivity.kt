@@ -1,11 +1,14 @@
 package za.co.faceforge
 
 import android.Manifest
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import android.view.View
 import android.widget.Button
 import android.widget.ImageView
@@ -70,6 +73,9 @@ class MainActivity : AppCompatActivity() {
                 runOnUiThread {
                     sourceBitmap = scaled
                     sourceFace = face
+                    if (face != null) {
+                        getSharedPreferences("faceforge", MODE_PRIVATE).edit().putString("source_uri", uri.toString()).apply()
+                    }
                     statusText.text = if (face != null) {
                         "Source face ready (${faces.size} face(s) found). Start camera, then tap Swap still image."
                     } else {
@@ -97,6 +103,8 @@ class MainActivity : AppCompatActivity() {
 
         findViewById<Button>(R.id.sourceButton).setOnClickListener { sourcePicker.launch("image/*") }
         swapButton.setOnClickListener { onSwapStillClicked() }
+        findViewById<Button>(R.id.liveSwapButton).setOnClickListener { startLiveOverlay() }
+        findViewById<Button>(R.id.stopLiveButton).setOnClickListener { stopLiveOverlay() }
         findViewById<Button>(R.id.cameraButton).setOnClickListener {
             if (cameraStarted) {
                 statusText.text = "Camera is running. Close and reopen the app to reset."
@@ -179,6 +187,33 @@ class MainActivity : AppCompatActivity() {
                 faceDetector = null
             }
         }, ContextCompat.getMainExecutor(this))
+    }
+
+    private fun startLiveOverlay() {
+        val uri = sourceFaceUri
+        if (uri == null || sourceFace == null) {
+            statusText.text = "Pick a source image with a clear face first."
+            return
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !Settings.canDrawOverlays(this)) {
+            Toast.makeText(this, "Grant overlay permission, then tap Start live overlay again.", Toast.LENGTH_LONG).show()
+            startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
+            return
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+            permissionRequest.launch(Manifest.permission.POST_NOTIFICATIONS)
+            return
+        }
+        getSharedPreferences("faceforge", MODE_PRIVATE).edit().putString("source_uri", uri.toString()).apply()
+        val i = Intent(this, OverlaySwapService::class.java)
+        ContextCompat.startForegroundService(this, i)
+        statusText.text = "Live overlay started. Open another app; the swapped face overlay should appear."
+    }
+
+    private fun stopLiveOverlay() {
+        stopService(Intent(this, OverlaySwapService::class.java))
+        statusText.text = "Live overlay stopped."
     }
 
     private fun onSwapStillClicked() {
